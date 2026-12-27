@@ -55,7 +55,7 @@ function allowedOrigins(env) {
 
 function applyCors(req, res, env) {
   const origin = req.headers?.origin || "";
-  if (!allowedOrigins(env).includes(origin)) return false;
+  if (!allowedOrigins(env).includes(origin) && !/^https:\/\/[a-z0-9-]+\.metaaivm\.com$/.test(origin)) return false;
   res.setHeader("access-control-allow-origin", origin);
   res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
   res.setHeader("access-control-allow-headers", "content-type");
@@ -68,6 +68,8 @@ function isOriginAllowed(req, env) {
   const origin = req.headers?.origin;
   if (!origin) return true; // curl/servidor: sem Origin, CORS não se aplica
   if (allowedOrigins(env).includes(origin)) return true;
+  // Prévia do Space dentro do app Muse (subdomínio muda a cada sessão).
+  if (/^https:\/\/[a-z0-9-]+\.metaaivm\.com$/.test(origin)) return true;
   console.error("origin_not_allowed", JSON.stringify({ origin }));
   return false;
 }
