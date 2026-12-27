@@ -1,0 +1,16 @@
+# Central do Açaí — servidor Pix (Cloudflare Worker)
+# SEM segredos neste arquivo. As chaves vão como secrets do Cloudflare
+# (veja o README). Nunca cole chave aqui, no código ou no chat.
+
+name = "central-do-acai-pix"
+main = "src/worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[vars]
+# Origem exata do site autorizada a chamar este servidor (CORS).
+# Troque pelo endereço público final do site da Central do Açaí.
+ALLOWED_ORIGIN = "https://TROQUE-PELO-DOMINIO-DO-SITE"
+# URL pública deste worker (preencha depois do primeiro deploy e
+# faça deploy de novo). Usada para montar o webhook da Sigilo Pay.
+# PUBLIC_BASE_URL = "https://central-do-acai-pix.SEUUSUARIO.workers.dev"

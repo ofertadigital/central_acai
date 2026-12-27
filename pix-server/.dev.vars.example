@@ -1,0 +1,8 @@
+# Copie para ".dev.vars" SOMENTE para teste local (wrangler dev).
+# O arquivo .dev.vars nunca vai para o git nem para o deploy:
+# em produção as chaves são secrets do Cloudflare (veja o README).
+SIGILOPAY_PUBLIC_KEY=
+SIGILOPAY_SECRET_KEY=
+SIGILOPAY_WEBHOOK_TOKEN=
+ALLOWED_ORIGIN=
+PUBLIC_BASE_URL=

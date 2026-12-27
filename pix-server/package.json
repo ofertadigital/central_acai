@@ -1,0 +1,1 @@
+{"description":"Servidor seguro do Pix (Sigilo Pay) para a Central do Açaí — Cloudflare Worker sem dependências.","name":"central-do-acai-pix-server","private":true,"scripts":{"deploy":"wrangler deploy","dev":"wrangler dev","test":"node --test"},"type":"module","version":"1.0.0"}
