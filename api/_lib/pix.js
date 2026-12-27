@@ -26,7 +26,18 @@
 //                           usada para montar o callbackUrl do webhook
 //                           (ex.: https://central-acai.vercel.app)
 //   SIGILOPAY_API_BASE      (opcional) padrão https://app.sigilopay.com.br/api/v1
+//   UTMIFY_API_TOKEN        token da UTMify (Integrações → Webhooks →
+//                           Credenciais de API). Sem ele, nada é enviado.
+//   UTMIFY_API_BASE         (opcional) padrão https://api.utmify.com.br
+//   UTMIFY_PLATFORM         (opcional) nome da plataforma no painel UTMify
+//                           (padrão: CentralDoAcai)
+//   UTMIFY_ORDER_SECRET     (opcional) chave para assinar os dados do pedido
+//                           enviados à UTMify; se faltar, usa a chave secreta
+//                           do provedor de pagamento
 //
+// Os pedidos também são enviados à UTMify (rastreamento de vendas): ao gerar
+// o Pix vai um pedido "waiting_payment" e, quando o pagamento é confirmado,
+// o mesmo pedido é atualizado para "paid". O token da UTMify fica só aqui.
 // Este arquivo fica em api/_lib/ de propósito: pastas/arquivos com "_"
 // não viram rota na Vercel, é só módulo compartilhado.
 
@@ -37,10 +48,24 @@ const DEFAULT_LXPAY_API_BASE = "https://api.lxpayoficial.online";
 const DEFAULT_ALLOWED_ORIGIN = "https://ofertadigital.github.io";
 const STATUS_CACHE_TTL_MS = 5000;
 const MAX_BODY_BYTES = 64 * 1024;
+const DEFAULT_UTMIFY_API_BASE = "https://api.utmify.com.br";
+const UTMIFY_TRACKING_KEYS = [
+  "src",
+  "sck",
+  "utm_source",
+  "utm_campaign",
+  "utm_medium",
+  "utm_content",
+  "utm_term",
+];
+const UTMIFY_SENT_TTL_MS = 10 * 60 * 1000;
+const UTMIFY_TIMEOUT_MS = 4000;
 
 // Cache curto do status para não martelar a Sigilo Pay (polling gera 429).
 // Vive na memória da instância da função; some quando ela recicla, tudo bem.
 const statusCache = new Map();
+// Evita reenviar o mesmo pedido/status à UTMify a cada consulta de status.
+const utmifySentCache = new Map();
 
 function sendJson(res, status, body) {
   res.setHeader("content-type", "application/json; charset=utf-8");
@@ -217,6 +242,17 @@ function validateChargePayload(data) {
   if (typeof data.dueDate === "string" && !Number.isNaN(Date.parse(data.dueDate))) {
     payload.dueDate = data.dueDate;
   }
+  // Parâmetros de campanha capturados pelo script de UTMs da UTMify no site.
+  if (isPlainObject(data.tracking)) {
+    const tracking = {};
+    for (const key of UTMIFY_TRACKING_KEYS) {
+      const value = data.tracking[key];
+      if (typeof value === "string" && value.trim()) {
+        tracking[key] = value.trim().slice(0, 255);
+      }
+    }
+    if (Object.keys(tracking).length > 0) payload.tracking = tracking;
+  }
 
   return { payload };
 }
@@ -287,9 +323,204 @@ function mapLxStatus(status) {
   }
 }
 
+// ---------- UTMify (envio de vendas) ----------
+function usesUtmify(env) {
+  return Boolean(env.UTMIFY_API_TOKEN);
+}
+
+function utmifyApiBase(env) {
+  return (env.UTMIFY_API_BASE || DEFAULT_UTMIFY_API_BASE).replace(/\/+$/, "");
+}
+
+// UTMify espera datas em UTC no formato "YYYY-MM-DD HH:MM:SS".
+function formatUtmifyDate(value) {
+  const date = value ? new Date(value) : new Date();
+  const valid = Number.isNaN(date.getTime()) ? new Date() : date;
+  return valid.toISOString().slice(0, 19).replace("T", " ");
+}
+
+function clientIp(req) {
+  const headers = req?.headers || {};
+  const raw = headers["x-forwarded-for"] || headers["x-real-ip"] || headers["X-Forwarded-For"] || "";
+  const ip = String(raw).split(",")[0].trim();
+  return /^[0-9a-fA-F:.]{3,45}$/.test(ip) ? ip : null;
+}
+
+// Retrato do pedido no momento da cobrança. Fica assinado (para não ser
+// alterado pelo navegador) e é anexado aos dados da cobrança na LX Pay, para
+// que a confirmação de pagamento consiga atualizar a UTMify mesmo com a
+// página fechada.
+function buildUtmifySnapshot(payload, ip, nowMs) {
+  const tracking = {};
+  for (const key of UTMIFY_TRACKING_KEYS) {
+    tracking[key] = payload.tracking?.[key] ?? null;
+  }
+  return {
+    orderId: payload.identifier,
+    createdAt: formatUtmifyDate(nowMs),
+    customer: {
+      name: payload.client.name,
+      email: payload.client.email || "",
+      phone: payload.client.phone || null,
+      document: payload.client.document || null,
+      country: "BR",
+      ...(ip ? { ip } : {}),
+    },
+    products: payload.products.map((product) => ({
+      id: product.id,
+      name: product.name,
+      quantity: product.quantity,
+      priceInCents: Math.round(product.price * 100),
+    })),
+    tracking,
+    totalCents: Math.round(payload.amount * 100),
+  };
+}
+
+function orderSigningKey(env) {
+  const secret =
+    env.UTMIFY_ORDER_SECRET ||
+    env.LXPAY_SECRET_KEY ||
+    env.SIGILOPAY_SECRET_KEY ||
+    env.UTMIFY_API_TOKEN ||
+    "";
+  return createHmac("sha256", "central-do-acai-utmify-order").update(String(secret)).digest();
+}
+
+function signOrderToken(env, snapshot) {
+  const body = Buffer.from(JSON.stringify(snapshot)).toString("base64url");
+  const signature = createHmac("sha256", orderSigningKey(env)).update(body).digest("base64url");
+  return `${body}.${signature}`;
+}
+
+function verifyOrderToken(env, token) {
+  if (typeof token !== "string" || token.length === 0 || token.length > 16384) return null;
+  const parts = token.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const expected = createHmac("sha256", orderSigningKey(env)).update(parts[0]).digest("base64url");
+  if (!tokensMatch(parts[1], expected)) return null;
+  try {
+    const snapshot = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+    return isPlainObject(snapshot) && typeof snapshot.orderId === "string" ? snapshot : null;
+  } catch {
+    return null;
+  }
+}
+
+function snapshotFromMetadata(env, metadata) {
+  if (!isPlainObject(metadata)) return null;
+  return verifyOrderToken(env, metadata.utmifyOrder);
+}
+
+function snapshotFromOrderToken(env, token, transactionId) {
+  const snapshot = verifyOrderToken(env, token);
+  if (!snapshot) return null;
+  // O token vindo do navegador só vale para a transação que o gerou.
+  if (snapshot.transactionId !== transactionId) return null;
+  return snapshot;
+}
+
+function toUtmifyPayload(env, snapshot, status, approvedAt) {
+  const tracking = isPlainObject(snapshot.tracking) ? snapshot.tracking : {};
+  const trackingParameters = {};
+  for (const key of UTMIFY_TRACKING_KEYS) {
+    const value = tracking[key];
+    trackingParameters[key] = typeof value === "string" && value ? value : null;
+  }
+  const customer = isPlainObject(snapshot.customer) ? snapshot.customer : {};
+  const totalCents = Number.isInteger(snapshot.totalCents) ? snapshot.totalCents : 0;
+  return {
+    orderId: snapshot.orderId,
+    platform: env.UTMIFY_PLATFORM || "CentralDoAcai",
+    paymentMethod: "pix",
+    status,
+    createdAt: snapshot.createdAt,
+    approvedDate: status === "paid" ? formatUtmifyDate(approvedAt) : null,
+    refundedAt: status === "refunded" ? formatUtmifyDate(approvedAt) : null,
+    customer: {
+      name: customer.name || "",
+      email: customer.email || "",
+      phone: customer.phone || null,
+      document: customer.document || null,
+      country: customer.country || "BR",
+      ...(customer.ip ? { ip: customer.ip } : {}),
+    },
+    products: (Array.isArray(snapshot.products) ? snapshot.products : []).map((product) => ({
+      id: String(product.id),
+      name: String(product.name),
+      planId: null,
+      planName: null,
+      quantity: product.quantity,
+      priceInCents: product.priceInCents,
+    })),
+    trackingParameters,
+    commission: {
+      totalPriceInCents: totalCents,
+      gatewayFeeInCents: 0,
+      userCommissionInCents: totalCents,
+      currency: "BRL",
+    },
+    isTest: false,
+  };
+}
+
+// Envia (ou atualiza) o pedido na UTMify. Falha aqui nunca derruba o Pix:
+// só registra o status e a mensagem, sem token nem dados do cliente.
+async function sendUtmifyOrder(fetchFn, env, snapshot, status, approvedAt, sentCache) {
+  if (!usesUtmify(env) || !isPlainObject(snapshot) || typeof snapshot.orderId !== "string") {
+    return { ok: false, skipped: true };
+  }
+  const cache = sentCache || utmifySentCache;
+  const now = Date.now();
+  const cacheKey = `${snapshot.orderId}:${status}`;
+  const previous = cache.get(cacheKey);
+  if (previous && now - previous < UTMIFY_SENT_TTL_MS) return { ok: true, skipped: true };
+
+  const body = JSON.stringify(toUtmifyPayload(env, snapshot, status, approvedAt));
+  let response;
+  try {
+    response = await fetchFn(`${utmifyApiBase(env)}/api-credentials/orders`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        "user-agent": "central-do-acai-pix-server/1.0",
+        "x-api-token": env.UTMIFY_API_TOKEN,
+      },
+      body,
+      redirect: "manual",
+      signal:
+        typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? AbortSignal.timeout(UTMIFY_TIMEOUT_MS)
+          : undefined,
+    });
+  } catch {
+    console.error("utmify_error", JSON.stringify({ status: 0, message: "unavailable", orderStatus: status }));
+    return { ok: false, status: 502 };
+  }
+  if (!response.ok) {
+    let message = null;
+    try {
+      const text = await response.text();
+      message = text ? text.slice(0, 300) : null;
+    } catch {
+      message = null;
+    }
+    console.error("utmify_error", JSON.stringify({ status: response.status, message, orderStatus: status }));
+    return { ok: false, status: response.status };
+  }
+  cache.set(cacheKey, now);
+  if (cache.size > 200) {
+    for (const [key, at] of cache) {
+      if (now - at > UTMIFY_SENT_TTL_MS) cache.delete(key);
+    }
+  }
+  return { ok: true };
+}
+
 // Converte o pedido já validado para o formato da LX Pay:
 // valor em CENTAVOS e idempotencyKey = identificador do pedido.
-function toLxPayload(payload) {
+function toLxPayload(payload, utmifyToken) {
   const phone = payload.client.phone;
   const body = {
     amount: Math.round(payload.amount * 100),
@@ -304,7 +535,9 @@ function toLxPayload(payload) {
       phone: phone.length >= 12 && phone.startsWith("55") ? `+${phone}` : `+55${phone}`,
     },
   };
-  if (payload.metadata) body.metadata = payload.metadata;
+  const metadata = { ...(payload.metadata || {}) };
+  if (utmifyToken) metadata.utmifyOrder = utmifyToken;
+  if (Object.keys(metadata).length > 0) body.metadata = metadata;
   return body;
 }
 
@@ -372,6 +605,9 @@ async function fetchTransactionStatus(env, deps, id) {
           status: lx ? mapLxStatus(result.data?.status) : result.data?.status ?? "PENDING",
           paidAt: result.data?.paidAt ?? null,
         },
+        // Uso interno (não vai para o navegador): traz o retrato do pedido
+        // anexado na cobrança para atualizar a UTMify quando for pago.
+        metadata: result.data?.metadata ?? null,
       }
     : { ok: false, status: result.status, code: result.code };
   // Só cacheia sucesso; erro pode ser transitório.
@@ -392,6 +628,7 @@ function resolveDeps(deps = {}) {
     env: deps.env || process.env,
     fetch: deps.fetch || globalThis.fetch,
     cache: deps.cache || statusCache,
+    utmifySent: deps.utmifySent || utmifySentCache,
     now: deps.now || (() => Date.now()),
   };
 }
@@ -399,7 +636,7 @@ function resolveDeps(deps = {}) {
 // POST /api/pix/charge — cria a cobrança Pix na Sigilo Pay.
 export function createChargeHandler(deps = {}) {
   return async function handler(req, res) {
-    const { env, fetch: fetchFn, cache, now } = resolveDeps(deps);
+    const { env, fetch: fetchFn, cache, now, utmifySent } = resolveDeps(deps);
     if (handlePreflight(req, res, env)) return;
     applyCors(req, res, env);
     if (!isOriginAllowed(req, env)) {
@@ -431,20 +668,31 @@ export function createChargeHandler(deps = {}) {
     }
 
     const payload = validation.payload;
+    if (!payload.identifier) payload.identifier = `central-acai-${randomUUID()}`;
+    const utmifyEnabled = usesUtmify(env);
+    const snapshot = buildUtmifySnapshot(payload, clientIp(req), now());
+    // Assinado para ir junto da cobrança na LX Pay; o aviso de pagamento
+    // consegue então atualizar a UTMify mesmo com o site fechado.
+    const metadataToken = utmifyEnabled ? signOrderToken(env, snapshot) : null;
     const lx = usesLxPay(env);
     let result;
     if (lx) {
       result = await callLxPay(fetchFn, env, "/api/v1/transactions", {
         method: "POST",
-        body: JSON.stringify(toLxPayload(payload)),
+        body: JSON.stringify(toLxPayload(payload, metadataToken)),
       });
     } else {
       // O callback é montado pelo servidor (nunca aceito do navegador).
       const publicBase = (env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
       if (publicBase) payload.callbackUrl = `${publicBase}/api/pix/webhook`;
+      const sigiloPayload = { ...payload };
+      delete sigiloPayload.tracking;
+      if (metadataToken) {
+        sigiloPayload.metadata = { ...(payload.metadata || {}), utmifyOrder: metadataToken };
+      }
       result = await callSigilo(fetchFn, env, "/gateway/pix/receive", {
         method: "POST",
-        body: JSON.stringify(payload),
+        body: JSON.stringify(sigiloPayload),
       });
     }
     if (!result.ok) {
@@ -487,6 +735,14 @@ export function createChargeHandler(deps = {}) {
         },
       });
     }
+    let orderToken = null;
+    if (utmifyEnabled) {
+      // Envia o pedido como aguardando pagamento; se a UTMify falhar, o Pix
+      // continua valendo (a falha só fica registrada no log).
+      await sendUtmifyOrder(fetchFn, env, snapshot, "waiting_payment", null, utmifySent);
+      // Este token vai para o navegador e só vale para esta transação.
+      orderToken = signOrderToken(env, { ...snapshot, transactionId: tx.transactionId ?? null });
+    }
     // Devolve só o necessário para o cliente pagar — nada de dados do cliente.
     return sendJson(res, 201, {
       transactionId: tx.transactionId ?? null,
@@ -496,6 +752,7 @@ export function createChargeHandler(deps = {}) {
         image: pix.image ?? null,
         expiresAt: pix.expiresAt ?? null,
       },
+      ...(orderToken ? { orderToken } : {}),
     });
   };
 }
@@ -516,14 +773,32 @@ export function createStatusHandler(deps = {}) {
     if (!hasKeys(env)) {
       return sendError(res, 500, "server_not_configured", "Pagamento indisponível no momento.");
     }
-    const id =
-      req.query?.id || new URL(req.url || "/", "http://localhost").searchParams.get("id") || "";
+    const search = new URL(req.url || "/", "http://localhost").searchParams;
+    const id = req.query?.id || search.get("id") || "";
+    const orderParam = req.query?.order || search.get("order") || "";
     if (!/^[A-Za-z0-9._-]{1,128}$/.test(id)) {
       return sendError(res, 400, "invalid_transaction_id", "Transação inválida.");
     }
     const result = await fetchTransactionStatus(env, resolved, id);
     if (!result.ok) {
       return sendError(res, result.status, result.code, "Não foi possível consultar o pagamento.");
+    }
+    if (result.body.status === "COMPLETED" && usesUtmify(env)) {
+      // Usa o retrato assinado anexado na cobrança (LX Pay) ou, se não vier,
+      // o token assinado que o navegador devolveu junto da consulta.
+      const snapshot =
+        snapshotFromMetadata(env, result.metadata) ||
+        snapshotFromOrderToken(env, orderParam, id);
+      if (snapshot) {
+        await sendUtmifyOrder(
+          resolved.fetch,
+          env,
+          snapshot,
+          "paid",
+          result.body.paidAt,
+          resolved.utmifySent,
+        );
+      }
     }
     return sendJson(res, 200, result.body);
   };
@@ -580,6 +855,19 @@ async function handleLxWebhook(req, res, resolved) {
   if (!result.ok && result.status !== 404) {
     return sendError(res, 502, "gateway_error", "Tente novamente.");
   }
+  const lxPaidEvent =
+    data.event === "payment_completed" ||
+    data.event === "transaction.paid" ||
+    String(data.data?.status || "").toLowerCase() === "completed";
+  if (lxPaidEvent && usesUtmify(env)) {
+    const snapshot =
+      snapshotFromMetadata(env, result.metadata) ||
+      snapshotFromMetadata(env, data.data?.metadata);
+    if (snapshot) {
+      const approvedAt = (result.ok && result.body.paidAt) || data.data?.paidAt || data.timestamp || null;
+      await sendUtmifyOrder(resolved.fetch, env, snapshot, "paid", approvedAt, resolved.utmifySent);
+    }
+  }
   return sendJson(res, 200, { ok: true, status: result.ok ? result.body.status : "NOT_FOUND" });
 }
 
@@ -618,6 +906,22 @@ export function createWebhookHandler(deps = {}) {
       if (!result.ok && result.status !== 404) {
         // Erro transitório: 502 faz a Sigilo Pay tentar de novo depois.
         return sendError(res, 502, "gateway_error", "Tente novamente.");
+      }
+      const sigiloPaidEvent = String(data.event || "").toUpperCase() === "TRANSACTION_PAID";
+      if ((result.ok && result.body.status === "COMPLETED" || sigiloPaidEvent) && usesUtmify(env)) {
+        const snapshot =
+          snapshotFromMetadata(env, result.metadata) ||
+          snapshotFromMetadata(env, data.metadata);
+        if (snapshot) {
+          await sendUtmifyOrder(
+            resolved.fetch,
+            env,
+            snapshot,
+            "paid",
+            result.ok ? result.body.paidAt : null,
+            resolved.utmifySent,
+          );
+        }
       }
       return sendJson(res, 200, {
         ok: true,

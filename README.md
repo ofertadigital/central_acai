@@ -35,6 +35,24 @@ troca não derrubar o pagamento.
 - `PUBLIC_BASE_URL` — URL pública do projeto na Vercel
   (ex.: `https://central-acai.vercel.app`), usada no `callbackUrl` do webhook
 
+## UTMify (envio de vendas)
+
+O site carrega o pixel e o script de UTMs da UTMify. O servidor também envia
+cada pedido para a UTMify pela API de vendas: ao gerar o Pix vai um pedido
+`waiting_payment` e, quando o pagamento é confirmado, o mesmo pedido é
+atualizado para `paid` (inclusive pelo aviso de pagamento da LX Pay, com o
+site fechado). Os parâmetros de campanha (`utm_source`, `utm_campaign`,
+`utm_medium`, `utm_content`, `utm_term`, `src`, `sck`) são lidos do que o
+script da UTMify guardou no navegador.
+
+- `UTMIFY_API_TOKEN` — token da UTMify (Integrações → Webhooks →
+  Credenciais de API). Sem ele, nada é enviado à UTMify.
+- `UTMIFY_API_BASE` — (opcional) padrão `https://api.utmify.com.br`
+- `UTMIFY_PLATFORM` — (opcional) nome da plataforma no painel UTMify
+  (padrão `CentralDoAcai`)
+- `UTMIFY_ORDER_SECRET` — (opcional) chave para assinar os dados do pedido;
+  se faltar, é usada a chave secreta do provedor de pagamento
+
 ## Testes
 
 ```bash

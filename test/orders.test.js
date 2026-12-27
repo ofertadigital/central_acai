@@ -4,10 +4,11 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
 const code=html.slice(html.indexOf('function orderDetails('),html.indexOf('function confirmOrder('));
+const statusUrlCode=html.slice(html.indexOf('function pixStatusUrl('),html.indexOf('function checkPixStatus('));
 function setup(){
  const context={orders:[],orderSeq:1000,renderOrders(){},cart:[{qty:1,name:'Açaí',unit:9.9}],cartTotal:()=>9.9,
  addressText:()=> 'Endereço de teste',deliveryType:'padrao',Date,PIX_API_URL:'https://example.test/api'};
- vm.createContext(context);vm.runInContext(code,context);return context;
+ vm.createContext(context);vm.runInContext(statusUrlCode,context);vm.runInContext(code,context);return context;
 }
 test('pedido com cobrança criada aparece aguardando pagamento, não em preparo',()=>{
  const c=setup(),o=c.recordPixOrder({transactionId:'tx-1',status:'PENDING'},c.orderDetails());

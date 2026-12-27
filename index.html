@@ -399,7 +399,12 @@ footer b{color:var(--purple)}
       </div>
       <!-- STEP 2 -->
       <div class="ck-body hidden" id="ckStep2">
-        <h3>Forma de pagamento</h3>
+        <h3>Seus dados</h3>
+        <p class="hint">Usamos só para confirmar e entregar seu pedido.</p>
+        <div class="field"><label for="custName">Nome completo</label><input id="custName" placeholder="Seu nome" autocomplete="name"></div>
+        <div class="field"><label for="custPhone">Telefone / WhatsApp</label><input id="custPhone" type="tel" placeholder="(91) 99999-9999" autocomplete="tel"></div>
+        <div class="field hidden" id="docField"><label for="custDoc">CPF ou CNPJ <span>(obrigatório para o Pix)</span></label><input id="custDoc" inputmode="numeric" placeholder="000.000.000-00" maxlength="18" autocomplete="off"></div>
+        <h3 style="margin-top:24px">Forma de pagamento</h3>
         <p class="hint">Pague com Pix e receba sem sair de casa.</p>
         <button class="radio-card sel" id="payPix">
           <span class="radio-dot"></span>
@@ -409,12 +414,6 @@ footer b{color:var(--purple)}
           <span class="radio-dot"></span>
           <span class="rc"><b>Cartão de crédito</b><small>Indisponível no momento</small></span>
         </button>
-        <h3 style="margin-top:24px">Seus dados</h3>
-        <p class="hint">Usamos só para confirmar e entregar seu pedido.</p>
-        <div class="field"><label for="custName">Nome completo</label><input id="custName" placeholder="Seu nome" autocomplete="name"></div>
-        <div class="field"><label for="custEmail">E-mail</label><input id="custEmail" type="email" placeholder="voce@email.com" autocomplete="email"></div>
-        <div class="field"><label for="custPhone">Telefone / WhatsApp</label><input id="custPhone" type="tel" placeholder="(91) 99999-9999" autocomplete="tel"></div>
-        <div class="field hidden" id="docField"><label for="custDoc">CPF ou CNPJ <span>(obrigatório para o Pix)</span></label><input id="custDoc" inputmode="numeric" placeholder="000.000.000-00" maxlength="18" autocomplete="off"></div>
         <div class="totals" style="padding:8px 0 0" id="ckTotals2"></div>
       </div>
       <!-- STEP 3 -->
@@ -486,6 +485,7 @@ footer b{color:var(--purple)}
 
 <div class="toast" id="toast" role="status"></div>
 
+<script src="/vendor/qrcode.js"></script>
 <script>
 var ADICIONAIS=[["Morango",2.5],["Banana",1.5],["Kiwi",2.5],["Manga",2],["Nutella",4],["Creme de morango",2.5],["Leite condensado",2],["Calda de chocolate",2],["Granola",2],["Leite em pó",2],["Paçoca",2],["Amendoim",1.5],["Coco ralado",1.5],["Whey protein",5]];
 var ACOMP=[["Banana",0],["Morango",0],["Granola",0],["Leite em pó",0],["Leite condensado",0],["Paçoca",0],["Amendoim",0],["Coco ralado",0],["Confete/M&M's",3],["Nutella",5],["Creme de avelã",4],["Creme de morango",3],["Calda de chocolate",2],["Calda de morango",2],["Kiwi",3],["Manga",2.5],["Uva",2.5],["Abacaxi",2.5],["Ovomaltine",3.5],["Chocoball",2.5],["Bis",3],["Kit Kat",4],["Sonho de Valsa",3.5],["Ouro Branco",3.5],["Negresco",3],["Oreo",3.5],["Marshmallow",2.5],["Whey protein",6]];
@@ -873,9 +873,8 @@ $("ckNext").addEventListener("click",function(){
     $("timesGrid").classList.remove("hidden");return}
   setStep(2);
  }else if(ckStep===2){
-  var name=$("custName").value.trim(),email=$("custEmail").value.trim(),phone=$("custPhone").value.replace(/\D/g,"");
+  var name=$("custName").value.trim(),phone=$("custPhone").value.replace(/\D/g,"");
   if(name.length<3){toast("Informe seu nome completo.",false);$("custName").focus();return}
-  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){toast("Informe um e-mail válido.",false);$("custEmail").focus();return}
   if(phone.length<10){toast("Informe um telefone/WhatsApp válido.",false);$("custPhone").focus();return}
   if(PIX_API_URL&&!validDoc(docDigits())){toast("Informe um CPF ou CNPJ válido para gerar o Pix.",false);$("custDoc").focus();return}
   setStep(3);
@@ -938,15 +937,29 @@ function stopPixTimers(){
  if(pixExpireTimer)clearInterval(pixExpireTimer);
  pixPollTimer=pixExpireTimer=null;
 }
+/* Parâmetros de campanha guardados pelo script de UTMs da UTMify. */
+function trackingParams(){
+ var keys=["src","sck","utm_source","utm_campaign","utm_medium","utm_content","utm_term"];
+ var out={};
+ function read(k){
+  var v=null,exp=null;
+  try{v=localStorage.getItem(k);exp=localStorage.getItem(k+"_exp")}catch(e){}
+  if(v&&exp&&!isNaN(Date.parse(exp))&&Date.parse(exp)<Date.now())v=null;
+  if(!v){try{v=new URLSearchParams(window.location.search).get(k)}catch(e){}}
+  return v&&String(v).trim()?String(v).trim().slice(0,255):null;
+ }
+ keys.forEach(function(k){out[k]=read(k)});
+ return out;
+}
 function pixPayload(){
  var total=Math.round(cartTotal()*100)/100;
  return {
   amount:total,
   description:"Pedido Central do Açaí",
   identifier:pixIdentifier,
+  tracking:trackingParams(),
   client:{
    name:$("custName").value.trim(),
-   email:$("custEmail").value.trim(),
    phone:$("custPhone").value.replace(/\D/g,""),
    document:docDigits()
   },
@@ -979,58 +992,97 @@ function startPixPayment(){
  $("ckScroll").scrollTop=0;
  createPixCharge();
 }
+// Cria a imagem localmente a partir do mesmo código copia e cola.
+// Não envia o código de pagamento para serviços externos de QR code.
+function showPixQr(code){
+ var img=$("pixQrImg"),empty=$("pixQrEmpty");
+ img.classList.add("hidden");img.removeAttribute("src");
+ empty.classList.remove("hidden");
+ try{
+  var qr=qrcode(0,"M");qr.addData(String(code),"Byte");qr.make();
+  img.onload=function(){img.classList.remove("hidden");empty.classList.add("hidden")};
+  img.onerror=function(){img.classList.add("hidden");empty.classList.remove("hidden");empty.textContent="Use o código copia e cola abaixo."};
+  img.src=qr.createDataURL(6,24);
+ }catch(e){empty.textContent="Use o código copia e cola abaixo."}
+}
 function createPixCharge(){
+ var details=orderDetails();
  if(!PIX_API_URL){pixChargeFailed();return}
  fetch(PIX_API_URL+"/pix/charge",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(pixPayload())})
- .then(function(r){if(!r.ok)throw new Error("http");return r.json()})
+ .then(function(r){
+   return r.json().catch(function(){return null}).then(function(d){
+     if(!r.ok){var e=(d&&d.error)||{};throw {reason:e.gatewayMessage||e.message||"",code:e.gatewayCode||e.code||("http "+r.status)}}
+     return d;
+   });
+ })
  .then(function(d){
-   if(!d||!d.pix||!d.pix.code)throw new Error("resposta");
+   if(!d||!d.pix||!d.pix.code)throw {reason:"",code:"sem_codigo_pix"};
    pixTx=d;
-   $("pixQrEmpty").classList.add("hidden");
-   if(d.pix.image){$("pixQrImg").src=d.pix.image;$("pixQrImg").classList.remove("hidden")}
-   else $("pixQrEmpty").classList.remove("hidden"),$("pixQrEmpty").textContent="Use o código copia e cola abaixo.";
+   recordPixOrder(d,details);
+   showPixQr(d.pix.code);
    $("pixCode").value=d.pix.code;$("pixCopy").disabled=false;
    $("pixCheck").classList.remove("hidden");
    setPixStatus("Aguardando confirmação do pagamento","",true);
    stopPixTimers();startPixCountdown(d.pix.expiresAt);
    pixPollTimer=setInterval(checkPixStatus,8000);
  })
- .catch(function(){pixChargeFailed()});
+ .catch(function(e){pixChargeFailed(e&&e.code?e:{reason:"",code:"sem_conexao"})});
 }
-function pixChargeFailed(){
+function pixChargeFailed(e){
  stopPixTimers();
  setPixStatus("Não foi possível gerar o Pix agora","err",false);
  $("pixQrImg").classList.add("hidden");
  $("pixQrEmpty").classList.remove("hidden");
- $("pixQrEmpty").textContent="O Pix está indisponível neste momento. Seu pedido não foi cobrado — tente novamente em instantes.";
+ var why=e&&e.reason?String(e.reason).slice(0,200):"O Pix está indisponível neste momento.";
+ if(!/[.!?]$/.test(why))why+=".";
+ $("pixQrEmpty").textContent=why+" Seu pedido não foi cobrado — confira seus dados e tente novamente."+(e&&e.code?" (código: "+String(e.code).slice(0,160)+")":"");
  $("pixRetry").classList.remove("hidden");
 }
 function startPixCountdown(expiresAt){
- var box=$("pixExpires");
- if(!expiresAt){box.classList.add("hidden");return}
- var end=new Date(expiresAt).getTime();
- if(isNaN(end)){box.classList.add("hidden");return}
+ var box=$("pixExpires"),providerEnd=Date.parse(expiresAt);
+ var screenEnd=Date.now()+5*60*1000;
+ var end=isNaN(providerEnd)?screenEnd:Math.min(screenEnd,providerEnd);
+ var bankExpires=!isNaN(providerEnd)&&providerEnd<=screenEnd;
  box.classList.remove("hidden");
  function tick(){
   var left=end-Date.now();
   if(left<=0){
-   stopPixTimers();
-   box.innerHTML="Este Pix <b>expirou</b>. Gere um novo para pagar.";
-   setPixStatus("Pix expirado","err",false);
-   $("pixCheck").classList.add("hidden");$("pixRetry").classList.remove("hidden");
+   if(pixExpireTimer)clearInterval(pixExpireTimer);
+   pixExpireTimer=null;
+   $("pixQrImg").classList.add("hidden");$("pixQrImg").removeAttribute("src");
+   $("pixQrEmpty").classList.remove("hidden");
+   $("pixCode").value="";$("pixCopy").disabled=true;
+   if(bankExpires){
+    box.innerHTML="O prazo deste código <b>terminou</b>.";
+    $("pixQrEmpty").textContent="Se você já pagou, verifique o pagamento antes de gerar outro Pix.";
+    setPixStatus("Prazo do código encerrado","err",false);
+   }else{
+    box.innerHTML="O prazo de <b>5 minutos nesta tela terminou</b>.";
+    $("pixQrEmpty").textContent="Isso não cancela a cobrança no banco. Se você já pagou, verifique antes de gerar outro Pix.";
+    setPixStatus("Prazo da tela encerrado","err",false);
+   }
+   $("pixCheck").classList.remove("hidden");$("pixRetry").classList.remove("hidden");
    return;
   }
-  var m=Math.floor(left/60000),s=Math.floor(left%60000/1000);
-  box.innerHTML="Este código expira em <b>"+m+":"+(s<10?"0":"")+s+"</b>";
+  var seconds=Math.ceil(left/1000),m=Math.floor(seconds/60),sec=seconds%60;
+  box.innerHTML=(bankExpires?"Prazo do código: ":"Tempo para pagar nesta tela: ")+"<b>"+m+":"+(sec<10?"0":"")+sec+"</b>";
  }
- tick();pixExpireTimer=setInterval(tick,1000);
+ pixExpireTimer=setInterval(tick,1000);tick();
+}
+function pixStatusUrl(transactionId,orderToken){
+ var url=PIX_API_URL+"/pix/status?id="+encodeURIComponent(transactionId);
+ if(orderToken)url+="&order="+encodeURIComponent(orderToken);
+ return url;
 }
 function checkPixStatus(){
  if(!PIX_API_URL||!pixTx||!pixTx.transactionId)return;
- fetch(PIX_API_URL+"/pix/status?id="+encodeURIComponent(pixTx.transactionId))
+ var transactionId=pixTx.transactionId;
+ fetch(pixStatusUrl(transactionId,pixTx.orderToken))
  .then(function(r){if(!r.ok)throw new Error("http");return r.json()})
  .then(function(d){
    if(!d||!d.status)return;
+   updatePixOrder(transactionId,d.status);
+   if(!pixTx||pixTx.transactionId!==transactionId)return;
    if(d.status==="COMPLETED"){
      stopPixTimers();
      setPixStatus("Pagamento confirmado!","ok",false);
@@ -1058,15 +1110,51 @@ $("pixCheck").addEventListener("click",function(){
    setPixStatus("Aguardando confirmação do pagamento","",true)},2500);
 });
 $("pixRetry").addEventListener("click",startPixPayment);
-function confirmOrder(pixPaid){
- if(!cart.length)return;
- orderSeq++;
- var num="CA-"+orderSeq;
- orders.unshift({num:num,items:cart.map(function(i){return i.qty+"× "+i.name}).join(", "),
-   total:cartTotal(),pixPaid:!!pixPaid,when:new Date().toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}),
+function orderDetails(){
+ return {items:cart.map(function(i){return i.qty+"× "+i.name}).join(", "),
+   total:cartTotal(),when:new Date().toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}),
    delivery:deliveryType==="padrao"?"Entrega padrão (20-35 min)":"Agendada para hoje às "+schedTime,
-   address:addressText()});
- cart=[];updateBagBar();
+   address:addressText(),cartItems:cart.slice()};
+}
+function recordPixOrder(transaction,details){
+ var existing=orders.find(function(o){return o.transactionId===transaction.transactionId});
+ if(existing)return existing;
+ var order=Object.assign({},details,{num:"CA-"+(++orderSeq),transactionId:transaction.transactionId,
+   orderToken:transaction.orderToken||null,
+   status:transaction.status||"PENDING",pixPaid:transaction.status==="COMPLETED"});
+ orders.unshift(order);renderOrders();return order;
+}
+function updatePixOrder(transactionId,status){
+ var order=orders.find(function(o){return o.transactionId===transactionId});
+ if(!order)return;
+ // Uma resposta pendente atrasada não pode desfazer a confirmação.
+ if(order.pixPaid&&status!=="REFUNDED"&&status!=="CHARGED_BACK")return;
+ order.status=status;order.pixPaid=status==="COMPLETED";renderOrders();
+}
+function refreshOrderPayments(){
+ orders.filter(function(o){return o.transactionId&&o.status==="PENDING"}).forEach(function(o){
+  fetch(pixStatusUrl(o.transactionId,o.orderToken))
+  .then(function(r){if(!r.ok)throw new Error("http");return r.json()})
+  .then(function(d){if(d&&d.status)updatePixOrder(o.transactionId,d.status)})
+  .catch(function(){/* Sem resposta, mantém o estado atual sem presumir pagamento. */});
+ });
+}
+function orderStatusLabel(order){
+ if(order.pixPaid)return "Em preparo";
+ if(order.status==="REFUNDED"||order.status==="CHARGED_BACK")return "Pagamento devolvido";
+ if(order.status==="FAILED")return "Pagamento não concluído";
+ return "Aguardando pagamento";
+}
+function confirmOrder(pixPaid){
+ var order=pixPaid&&pixTx?orders.find(function(o){return o.transactionId===pixTx.transactionId}):null;
+ if(!order){
+  if(!cart.length)return;
+  order=Object.assign(orderDetails(),{num:"CA-"+(++orderSeq),pixPaid:!!pixPaid,status:pixPaid?"COMPLETED":"PENDING"});
+  orders.unshift(order);
+ }else updatePixOrder(order.transactionId,"COMPLETED");
+ var num=order.num;
+ if(order.cartItems.length===cart.length&&order.cartItems.every(function(item,i){return item===cart[i]}))cart=[];
+ updateBagBar();
  [1,2,3].forEach(function(i){$("ckStep"+i).classList.add("hidden")});
  $("ckPix").classList.add("hidden");stopPixTimers();
  $("ckSteps").classList.add("hidden");$("ckFoot").classList.add("hidden");
@@ -1089,12 +1177,13 @@ function renderOrders(){
   return;
  }
  box.innerHTML=orders.map(function(o){
-  return '<div class="order-card"><div class="oc-head"><b>Pedido '+o.num+'</b><span class="status-pill">Em preparo</span></div>'+
+  return '<div class="order-card"><div class="oc-head"><b>Pedido '+esc(o.num)+'</b><span class="status-pill">'+orderStatusLabel(o)+'</span></div>'+
    '<p>'+esc(o.items)+'</p><p>'+o.when+' · '+esc(o.delivery)+'</p><p>'+esc(o.address)+'</p>'+
-   '<p class="oc-total">Total: '+fmt(o.total)+(o.pixPaid?' · Pix pago':' · Pix')+'</p></div>';
+   '<p class="oc-total">Total: '+fmt(o.total)+(o.pixPaid?' · Pix pago':o.status==='FAILED'?' · Pix não concluído':o.status==='REFUNDED'||o.status==='CHARGED_BACK'?' · Pix devolvido':' · Pix pendente')+'</p></div>';
  }).join("");
 }
 function showView(v){
+ if(v==="orders")refreshOrderPayments();
  $("viewMenu").classList.toggle("hidden",v!=="menu");
  $("viewOrders").classList.toggle("hidden",v!=="orders");
  $("tabMenu").classList.toggle("on",v==="menu");
