@@ -10,7 +10,7 @@ workers_dev = true
 [vars]
 # Origem exata do site autorizada a chamar este servidor (CORS).
 # Troque pelo endereço público final do site da Central do Açaí.
-ALLOWED_ORIGIN = "https://TROQUE-PELO-DOMINIO-DO-SITE"
+ALLOWED_ORIGIN = "https://ofertadigital.github.io"
 # URL pública deste worker (preencha depois do primeiro deploy e
 # faça deploy de novo). Usada para montar o webhook da Sigilo Pay.
 # PUBLIC_BASE_URL = "https://central-do-acai-pix.SEUUSUARIO.workers.dev"
