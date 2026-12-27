@@ -524,7 +524,11 @@ export function createChargeHandler(deps = {}) {
       status: "PENDING",
       pix: {
         code: tx.pixCopyPaste ?? null,
-        image: tx.pixQrCode ?? tx.pixQrCodeUrl ?? null,
+        image: tx.pixQrCode
+          ? tx.pixQrCode.startsWith("data:") || tx.pixQrCode.startsWith("http")
+            ? tx.pixQrCode
+            : `data:image/png;base64,${tx.pixQrCode}`
+          : null,
         expiresAt: tx.pixExpiresAt ?? null,
       },
     });
