@@ -989,6 +989,7 @@ function showPixQr(code){
  }catch(e){empty.textContent="Use o código copia e cola abaixo."}
 }
 function createPixCharge(){
+ var details=orderDetails();
  if(!PIX_API_URL){pixChargeFailed();return}
  fetch(PIX_API_URL+"/pix/charge",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(pixPayload())})
  .then(function(r){
@@ -1000,6 +1001,7 @@ function createPixCharge(){
  .then(function(d){
    if(!d||!d.pix||!d.pix.code)throw {reason:"",code:"sem_codigo_pix"};
    pixTx=d;
+   recordPixOrder(d,details);
    showPixQr(d.pix.code);
    $("pixCode").value=d.pix.code;$("pixCopy").disabled=false;
    $("pixCheck").classList.remove("hidden");
@@ -1052,10 +1054,13 @@ function startPixCountdown(expiresAt){
 }
 function checkPixStatus(){
  if(!PIX_API_URL||!pixTx||!pixTx.transactionId)return;
- fetch(PIX_API_URL+"/pix/status?id="+encodeURIComponent(pixTx.transactionId))
+ var transactionId=pixTx.transactionId;
+ fetch(PIX_API_URL+"/pix/status?id="+encodeURIComponent(transactionId))
  .then(function(r){if(!r.ok)throw new Error("http");return r.json()})
  .then(function(d){
    if(!d||!d.status)return;
+   updatePixOrder(transactionId,d.status);
+   if(!pixTx||pixTx.transactionId!==transactionId)return;
    if(d.status==="COMPLETED"){
      stopPixTimers();
      setPixStatus("Pagamento confirmado!","ok",false);
@@ -1083,15 +1088,50 @@ $("pixCheck").addEventListener("click",function(){
    setPixStatus("Aguardando confirmação do pagamento","",true)},2500);
 });
 $("pixRetry").addEventListener("click",startPixPayment);
-function confirmOrder(pixPaid){
- if(!cart.length)return;
- orderSeq++;
- var num="CA-"+orderSeq;
- orders.unshift({num:num,items:cart.map(function(i){return i.qty+"× "+i.name}).join(", "),
-   total:cartTotal(),pixPaid:!!pixPaid,when:new Date().toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}),
+function orderDetails(){
+ return {items:cart.map(function(i){return i.qty+"× "+i.name}).join(", "),
+   total:cartTotal(),when:new Date().toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}),
    delivery:deliveryType==="padrao"?"Entrega padrão (20-35 min)":"Agendada para hoje às "+schedTime,
-   address:addressText()});
- cart=[];updateBagBar();
+   address:addressText(),cartItems:cart.slice()};
+}
+function recordPixOrder(transaction,details){
+ var existing=orders.find(function(o){return o.transactionId===transaction.transactionId});
+ if(existing)return existing;
+ var order=Object.assign({},details,{num:"CA-"+(++orderSeq),transactionId:transaction.transactionId,
+   status:transaction.status||"PENDING",pixPaid:transaction.status==="COMPLETED"});
+ orders.unshift(order);renderOrders();return order;
+}
+function updatePixOrder(transactionId,status){
+ var order=orders.find(function(o){return o.transactionId===transactionId});
+ if(!order)return;
+ // Uma resposta pendente atrasada não pode desfazer a confirmação.
+ if(order.pixPaid&&status!=="REFUNDED"&&status!=="CHARGED_BACK")return;
+ order.status=status;order.pixPaid=status==="COMPLETED";renderOrders();
+}
+function refreshOrderPayments(){
+ orders.filter(function(o){return o.transactionId&&o.status==="PENDING"}).forEach(function(o){
+  fetch(PIX_API_URL+"/pix/status?id="+encodeURIComponent(o.transactionId))
+  .then(function(r){if(!r.ok)throw new Error("http");return r.json()})
+  .then(function(d){if(d&&d.status)updatePixOrder(o.transactionId,d.status)})
+  .catch(function(){/* Sem resposta, mantém o estado atual sem presumir pagamento. */});
+ });
+}
+function orderStatusLabel(order){
+ if(order.pixPaid)return "Em preparo";
+ if(order.status==="REFUNDED"||order.status==="CHARGED_BACK")return "Pagamento devolvido";
+ if(order.status==="FAILED")return "Pagamento não concluído";
+ return "Aguardando pagamento";
+}
+function confirmOrder(pixPaid){
+ var order=pixPaid&&pixTx?orders.find(function(o){return o.transactionId===pixTx.transactionId}):null;
+ if(!order){
+  if(!cart.length)return;
+  order=Object.assign(orderDetails(),{num:"CA-"+(++orderSeq),pixPaid:!!pixPaid,status:pixPaid?"COMPLETED":"PENDING"});
+  orders.unshift(order);
+ }else updatePixOrder(order.transactionId,"COMPLETED");
+ var num=order.num;
+ if(order.cartItems.length===cart.length&&order.cartItems.every(function(item,i){return item===cart[i]}))cart=[];
+ updateBagBar();
  [1,2,3].forEach(function(i){$("ckStep"+i).classList.add("hidden")});
  $("ckPix").classList.add("hidden");stopPixTimers();
  $("ckSteps").classList.add("hidden");$("ckFoot").classList.add("hidden");
@@ -1114,12 +1154,13 @@ function renderOrders(){
   return;
  }
  box.innerHTML=orders.map(function(o){
-  return '<div class="order-card"><div class="oc-head"><b>Pedido '+o.num+'</b><span class="status-pill">Em preparo</span></div>'+
+  return '<div class="order-card"><div class="oc-head"><b>Pedido '+esc(o.num)+'</b><span class="status-pill">'+orderStatusLabel(o)+'</span></div>'+
    '<p>'+esc(o.items)+'</p><p>'+o.when+' · '+esc(o.delivery)+'</p><p>'+esc(o.address)+'</p>'+
-   '<p class="oc-total">Total: '+fmt(o.total)+(o.pixPaid?' · Pix pago':' · Pix')+'</p></div>';
+   '<p class="oc-total">Total: '+fmt(o.total)+(o.pixPaid?' · Pix pago':o.status==='FAILED'?' · Pix não concluído':o.status==='REFUNDED'||o.status==='CHARGED_BACK'?' · Pix devolvido':' · Pix pendente')+'</p></div>';
  }).join("");
 }
 function showView(v){
+ if(v==="orders")refreshOrderPayments();
  $("viewMenu").classList.toggle("hidden",v!=="menu");
  $("viewOrders").classList.toggle("hidden",v!=="orders");
  $("tabMenu").classList.toggle("on",v==="menu");
