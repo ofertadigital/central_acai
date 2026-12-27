@@ -367,3 +367,14 @@ test("LX Pay: rota Vercel preserva espaços do corpo assinado", async () => {
     }
   }
 });
+
+
+test("LX Pay: pedido sem e-mail gera Pix sem inventar e-mail do cliente", async () => {
+  const { calls, fetchFn } = mockLx();
+  const handler = createChargeHandler({ env: LX_ENV, fetch: fetchFn, cache: new Map() });
+  const { email, ...client } = CLIENT;
+  const res = mockRes();
+  await handler(mockReq({ body: { client, products: PRODUCTS } }), res);
+  assert.equal(res.statusCode, 201);
+  assert.equal(Object.hasOwn(JSON.parse(calls[0].init.body).customer, "email"), false);
+});

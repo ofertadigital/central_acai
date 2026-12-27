@@ -148,7 +148,7 @@ function validateChargePayload(data) {
   const document = onlyDigits(client.document);
 
   if (name.length < 2 || name.length > 120) return { error: "invalid_client_name" };
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 160) {
+  if (email && (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 160)) {
     return { error: "invalid_client_email" };
   }
   if (phone.length < 10 || phone.length > 13) return { error: "invalid_client_phone" };
@@ -195,7 +195,7 @@ function validateChargePayload(data) {
 
   const payload = {
     amount,
-    client: { name, email, phone, document },
+    client: { name, ...(email ? { email } : {}), phone, document },
     products: cleanProducts,
   };
 
@@ -299,7 +299,7 @@ function toLxPayload(payload) {
     idempotencyKey: payload.identifier && payload.identifier.length >= 6 ? payload.identifier : `central-acai-${randomUUID()}`,
     customer: {
       name: payload.client.name,
-      email: payload.client.email,
+      ...(payload.client.email ? { email: payload.client.email } : {}),
       document: payload.client.document,
       phone: phone.length >= 12 && phone.startsWith("55") ? `+${phone}` : `+55${phone}`,
     },

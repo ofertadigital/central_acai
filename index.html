@@ -397,7 +397,12 @@ footer b{color:var(--purple)}
       </div>
       <!-- STEP 2 -->
       <div class="ck-body hidden" id="ckStep2">
-        <h3>Forma de pagamento</h3>
+        <h3>Seus dados</h3>
+        <p class="hint">Usamos só para confirmar e entregar seu pedido.</p>
+        <div class="field"><label for="custName">Nome completo</label><input id="custName" placeholder="Seu nome" autocomplete="name"></div>
+        <div class="field"><label for="custPhone">Telefone / WhatsApp</label><input id="custPhone" type="tel" placeholder="(91) 99999-9999" autocomplete="tel"></div>
+        <div class="field hidden" id="docField"><label for="custDoc">CPF ou CNPJ <span>(obrigatório para o Pix)</span></label><input id="custDoc" inputmode="numeric" placeholder="000.000.000-00" maxlength="18" autocomplete="off"></div>
+        <h3 style="margin-top:24px">Forma de pagamento</h3>
         <p class="hint">Pague com Pix e receba sem sair de casa.</p>
         <button class="radio-card sel" id="payPix">
           <span class="radio-dot"></span>
@@ -407,12 +412,6 @@ footer b{color:var(--purple)}
           <span class="radio-dot"></span>
           <span class="rc"><b>Cartão de crédito</b><small>Indisponível no momento</small></span>
         </button>
-        <h3 style="margin-top:24px">Seus dados</h3>
-        <p class="hint">Usamos só para confirmar e entregar seu pedido.</p>
-        <div class="field"><label for="custName">Nome completo</label><input id="custName" placeholder="Seu nome" autocomplete="name"></div>
-        <div class="field"><label for="custEmail">E-mail</label><input id="custEmail" type="email" placeholder="voce@email.com" autocomplete="email"></div>
-        <div class="field"><label for="custPhone">Telefone / WhatsApp</label><input id="custPhone" type="tel" placeholder="(91) 99999-9999" autocomplete="tel"></div>
-        <div class="field hidden" id="docField"><label for="custDoc">CPF ou CNPJ <span>(obrigatório para o Pix)</span></label><input id="custDoc" inputmode="numeric" placeholder="000.000.000-00" maxlength="18" autocomplete="off"></div>
         <div class="totals" style="padding:8px 0 0" id="ckTotals2"></div>
       </div>
       <!-- STEP 3 -->
@@ -872,9 +871,8 @@ $("ckNext").addEventListener("click",function(){
     $("timesGrid").classList.remove("hidden");return}
   setStep(2);
  }else if(ckStep===2){
-  var name=$("custName").value.trim(),email=$("custEmail").value.trim(),phone=$("custPhone").value.replace(/\D/g,"");
+  var name=$("custName").value.trim(),phone=$("custPhone").value.replace(/\D/g,"");
   if(name.length<3){toast("Informe seu nome completo.",false);$("custName").focus();return}
-  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){toast("Informe um e-mail válido.",false);$("custEmail").focus();return}
   if(phone.length<10){toast("Informe um telefone/WhatsApp válido.",false);$("custPhone").focus();return}
   if(PIX_API_URL&&!validDoc(docDigits())){toast("Informe um CPF ou CNPJ válido para gerar o Pix.",false);$("custDoc").focus();return}
   setStep(3);
@@ -945,7 +943,6 @@ function pixPayload(){
   identifier:pixIdentifier,
   client:{
    name:$("custName").value.trim(),
-   email:$("custEmail").value.trim(),
    phone:$("custPhone").value.replace(/\D/g,""),
    document:docDigits()
   },
@@ -1023,24 +1020,35 @@ function pixChargeFailed(e){
  $("pixRetry").classList.remove("hidden");
 }
 function startPixCountdown(expiresAt){
- var box=$("pixExpires");
- if(!expiresAt){box.classList.add("hidden");return}
- var end=new Date(expiresAt).getTime();
- if(isNaN(end)){box.classList.add("hidden");return}
+ var box=$("pixExpires"),providerEnd=Date.parse(expiresAt);
+ var screenEnd=Date.now()+5*60*1000;
+ var end=isNaN(providerEnd)?screenEnd:Math.min(screenEnd,providerEnd);
+ var bankExpires=!isNaN(providerEnd)&&providerEnd<=screenEnd;
  box.classList.remove("hidden");
  function tick(){
   var left=end-Date.now();
   if(left<=0){
-   stopPixTimers();
-   box.innerHTML="Este Pix <b>expirou</b>. Gere um novo para pagar.";
-   setPixStatus("Pix expirado","err",false);
-   $("pixCheck").classList.add("hidden");$("pixRetry").classList.remove("hidden");
+   if(pixExpireTimer)clearInterval(pixExpireTimer);
+   pixExpireTimer=null;
+   $("pixQrImg").classList.add("hidden");$("pixQrImg").removeAttribute("src");
+   $("pixQrEmpty").classList.remove("hidden");
+   $("pixCode").value="";$("pixCopy").disabled=true;
+   if(bankExpires){
+    box.innerHTML="O prazo deste código <b>terminou</b>.";
+    $("pixQrEmpty").textContent="Se você já pagou, verifique o pagamento antes de gerar outro Pix.";
+    setPixStatus("Prazo do código encerrado","err",false);
+   }else{
+    box.innerHTML="O prazo de <b>5 minutos nesta tela terminou</b>.";
+    $("pixQrEmpty").textContent="Isso não cancela a cobrança no banco. Se você já pagou, verifique antes de gerar outro Pix.";
+    setPixStatus("Prazo da tela encerrado","err",false);
+   }
+   $("pixCheck").classList.remove("hidden");$("pixRetry").classList.remove("hidden");
    return;
   }
-  var m=Math.floor(left/60000),s=Math.floor(left%60000/1000);
-  box.innerHTML="Este código expira em <b>"+m+":"+(s<10?"0":"")+s+"</b>";
+  var seconds=Math.ceil(left/1000),m=Math.floor(seconds/60),sec=seconds%60;
+  box.innerHTML=(bankExpires?"Prazo do código: ":"Tempo para pagar nesta tela: ")+"<b>"+m+":"+(sec<10?"0":"")+sec+"</b>";
  }
- tick();pixExpireTimer=setInterval(tick,1000);
+ pixExpireTimer=setInterval(tick,1000);tick();
 }
 function checkPixStatus(){
  if(!PIX_API_URL||!pixTx||!pixTx.transactionId)return;
