@@ -484,6 +484,7 @@ footer b{color:var(--purple)}
 
 <div class="toast" id="toast" role="status"></div>
 
+<script src="/vendor/qrcode.js"></script>
 <script>
 var ADICIONAIS=[["Morango",2.5],["Banana",1.5],["Kiwi",2.5],["Manga",2],["Nutella",4],["Creme de morango",2.5],["Leite condensado",2],["Calda de chocolate",2],["Granola",2],["Leite em pó",2],["Paçoca",2],["Amendoim",1.5],["Coco ralado",1.5],["Whey protein",5]];
 var ACOMP=[["Banana",0],["Morango",0],["Granola",0],["Leite em pó",0],["Leite condensado",0],["Paçoca",0],["Amendoim",0],["Coco ralado",0],["Confete/M&M's",3],["Nutella",5],["Creme de avelã",4],["Creme de morango",3],["Calda de chocolate",2],["Calda de morango",2],["Kiwi",3],["Manga",2.5],["Uva",2.5],["Abacaxi",2.5],["Ovomaltine",3.5],["Chocoball",2.5],["Bis",3],["Kit Kat",4],["Sonho de Valsa",3.5],["Ouro Branco",3.5],["Negresco",3],["Oreo",3.5],["Marshmallow",2.5],["Whey protein",6]];
@@ -977,6 +978,19 @@ function startPixPayment(){
  $("ckScroll").scrollTop=0;
  createPixCharge();
 }
+// Cria a imagem localmente a partir do mesmo código copia e cola.
+// Não envia o código de pagamento para serviços externos de QR code.
+function showPixQr(code){
+ var img=$("pixQrImg"),empty=$("pixQrEmpty");
+ img.classList.add("hidden");img.removeAttribute("src");
+ empty.classList.remove("hidden");
+ try{
+  var qr=qrcode(0,"M");qr.addData(String(code),"Byte");qr.make();
+  img.onload=function(){img.classList.remove("hidden");empty.classList.add("hidden")};
+  img.onerror=function(){img.classList.add("hidden");empty.classList.remove("hidden");empty.textContent="Use o código copia e cola abaixo."};
+  img.src=qr.createDataURL(6,24);
+ }catch(e){empty.textContent="Use o código copia e cola abaixo."}
+}
 function createPixCharge(){
  if(!PIX_API_URL){pixChargeFailed();return}
  fetch(PIX_API_URL+"/pix/charge",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(pixPayload())})
@@ -989,9 +1003,7 @@ function createPixCharge(){
  .then(function(d){
    if(!d||!d.pix||!d.pix.code)throw {reason:"",code:"sem_codigo_pix"};
    pixTx=d;
-   $("pixQrEmpty").classList.add("hidden");
-   if(d.pix.image){$("pixQrImg").src=d.pix.image;$("pixQrImg").classList.remove("hidden")}
-   else $("pixQrEmpty").classList.remove("hidden"),$("pixQrEmpty").textContent="Use o código copia e cola abaixo.";
+   showPixQr(d.pix.code);
    $("pixCode").value=d.pix.code;$("pixCopy").disabled=false;
    $("pixCheck").classList.remove("hidden");
    setPixStatus("Aguardando confirmação do pagamento","",true);
