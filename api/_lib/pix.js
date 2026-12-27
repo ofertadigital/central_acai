@@ -249,12 +249,23 @@ async function callSigilo(fetchFn, env, path, init) {
   }
 
   if (!response.ok) {
-    if (response.status === 429) return { ok: false, status: 429, code: "gateway_rate_limited" };
-    if (response.status === 404) return { ok: false, status: 404, code: "transaction_not_found" };
+    // Diagnóstico sem dados pessoais: só status e código/mensagem da Sigilo.
+    const gatewayCode =
+      (typeof data?.errorCode === "string" && data.errorCode) ||
+      (typeof data?.code === "string" && data.code) ||
+      (typeof data?.error?.code === "string" && data.error.code) ||
+      null;
+    const gatewayMessage =
+      (typeof data?.message === "string" && data.message.slice(0, 200)) ||
+      (typeof data?.error?.message === "string" && data.error.message.slice(0, 200)) ||
+      null;
+    console.error("sigilopay_error", JSON.stringify({ status: response.status, gatewayCode, gatewayMessage }));
+    if (response.status === 429) return { ok: false, status: 429, code: "gateway_rate_limited", gatewayCode, gatewayMessage };
+    if (response.status === 404) return { ok: false, status: 404, code: "transaction_not_found", gatewayCode, gatewayMessage };
     if (response.status === 422 || response.status === 400) {
-      return { ok: false, status: 422, code: "charge_rejected" };
+      return { ok: false, status: 422, code: "charge_rejected", gatewayCode, gatewayMessage };
     }
-    return { ok: false, status: 502, code: "gateway_error" };
+    return { ok: false, status: 502, code: "gateway_error", gatewayCode, gatewayMessage };
   }
   return { ok: true, status: response.status, data };
 }
@@ -347,7 +358,14 @@ export function createChargeHandler(deps = {}) {
       body: JSON.stringify(payload),
     });
     if (!result.ok) {
-      return sendError(res, result.status, result.code, "Não foi possível gerar o Pix agora.");
+      return sendJson(res, result.status, {
+        error: {
+          code: result.code,
+          message: "Não foi possível gerar o Pix agora.",
+          gatewayCode: result.gatewayCode ?? null,
+          gatewayMessage: result.gatewayMessage ?? null,
+        },
+      });
     }
 
     const tx = result.data || {};
