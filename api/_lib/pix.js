@@ -1,4 +1,4 @@
-// Central do Açaí — servidor seguro do Pix (Sigilo Pay)
+// Central do Açaí — servidor seguro do Pix (LX Pay; Sigilo Pay como reserva)
 // Vercel Serverless Functions (Node), sem dependências.
 //
 // O código vive no repositório GitHub ofertadigital/central_acai, mas quem
@@ -8,7 +8,15 @@
 // POST /api/pix/charge e GET /api/pix/status aqui, e este servidor fala
 // com a Sigilo Pay por trás.
 //
+// Provedor: se LXPAY_PUBLIC_KEY e LXPAY_SECRET_KEY existirem, o Pix é
+// gerado pela LX Pay. Enquanto elas não forem cadastradas, o servidor
+// continua usando a Sigilo Pay (para a troca não derrubar o pagamento).
+//
 // Variáveis de ambiente (Vercel → Settings → Environment Variables):
+//   LXPAY_PUBLIC_KEY        chave pública de vendas da LX Pay (pk_live_...)
+//   LXPAY_SECRET_KEY        chave secreta de vendas da LX Pay (sk_live_...)
+//   LXPAY_WEBHOOK_SECRET    (opcional) secret do webhook da LX Pay (whsec_...)
+//   LXPAY_API_BASE          (opcional) padrão https://api.lxpayoficial.online
 //   SIGILOPAY_PUBLIC_KEY    chave pública da Sigilo Pay
 //   SIGILOPAY_SECRET_KEY    chave secreta da Sigilo Pay
 //   SIGILOPAY_WEBHOOK_TOKEN token do webhook do painel Sigilo Pay
@@ -22,9 +30,10 @@
 // Este arquivo fica em api/_lib/ de propósito: pastas/arquivos com "_"
 // não viram rota na Vercel, é só módulo compartilhado.
 
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
 const DEFAULT_API_BASE = "https://app.sigilopay.com.br/api/v1";
+const DEFAULT_LXPAY_API_BASE = "https://api.lxpayoficial.online";
 const DEFAULT_ALLOWED_ORIGIN = "https://ofertadigital.github.io";
 const STATUS_CACHE_TTL_MS = 5000;
 const MAX_BODY_BYTES = 64 * 1024;
@@ -227,17 +236,84 @@ function sigiloHeaders(env) {
 }
 
 function hasKeys(env) {
-  return Boolean(env.SIGILOPAY_PUBLIC_KEY && env.SIGILOPAY_SECRET_KEY);
+  return Boolean(
+    (env.LXPAY_PUBLIC_KEY && env.LXPAY_SECRET_KEY) ||
+      (env.SIGILOPAY_PUBLIC_KEY && env.SIGILOPAY_SECRET_KEY),
+  );
 }
 
 // Chama a Sigilo Pay sem nunca devolver o corpo cru de erro dela ao
 // navegador (pode conter dados do cliente ou detalhes internos).
 async function callSigilo(fetchFn, env, path, init) {
+  return callGateway(fetchFn, `${apiBase(env)}${path}`, sigiloHeaders(env), init, "sigilopay_error");
+}
+
+// ---------- LX Pay ----------
+function usesLxPay(env) {
+  return Boolean(env.LXPAY_PUBLIC_KEY && env.LXPAY_SECRET_KEY);
+}
+
+function lxApiBase(env) {
+  return (env.LXPAY_API_BASE || DEFAULT_LXPAY_API_BASE).replace(/\/+$/, "");
+}
+
+// Vendas na LX Pay usam HTTP Basic: usuário = chave pública, senha = secreta.
+function lxHeaders(env) {
+  const basic = Buffer.from(`${env.LXPAY_PUBLIC_KEY}:${env.LXPAY_SECRET_KEY}`).toString("base64");
+  return {
+    "content-type": "application/json",
+    accept: "application/json",
+    "user-agent": "central-do-acai-pix-server/1.0",
+    authorization: `Basic ${basic}`,
+  };
+}
+
+async function callLxPay(fetchFn, env, path, init) {
+  return callGateway(fetchFn, `${lxApiBase(env)}${path}`, lxHeaders(env), init, "lxpay_error");
+}
+
+// A LX Pay responde em minúsculas; o site espera os nomes abaixo.
+function mapLxStatus(status) {
+  switch (String(status || "").toLowerCase()) {
+    case "paid":
+      return "COMPLETED";
+    case "failed":
+    case "cancelled":
+      return "FAILED";
+    case "refunded":
+      return "REFUNDED";
+    default:
+      return "PENDING"; // pending, processing
+  }
+}
+
+// Converte o pedido já validado para o formato da LX Pay:
+// valor em CENTAVOS e idempotencyKey = identificador do pedido.
+function toLxPayload(payload) {
+  const phone = payload.client.phone;
+  const body = {
+    amount: Math.round(payload.amount * 100),
+    currency: "BRL",
+    method: "pix",
+    description: payload.description || "Pedido Central do Açaí",
+    idempotencyKey: payload.identifier && payload.identifier.length >= 6 ? payload.identifier : `central-acai-${randomUUID()}`,
+    customer: {
+      name: payload.client.name,
+      email: payload.client.email,
+      document: payload.client.document,
+      phone: phone.length >= 12 && phone.startsWith("55") ? `+${phone}` : `+55${phone}`,
+    },
+  };
+  if (payload.metadata) body.metadata = payload.metadata;
+  return body;
+}
+
+async function callGateway(fetchFn, url, headers, init, logLabel) {
   let response;
   try {
-    response = await fetchFn(`${apiBase(env)}${path}`, {
+    response = await fetchFn(url, {
       ...init,
-      headers: sigiloHeaders(env),
+      headers,
       redirect: "manual",
     });
   } catch {
@@ -262,7 +338,7 @@ async function callSigilo(fetchFn, env, path, init) {
       (typeof data?.message === "string" && data.message.slice(0, 200)) ||
       (typeof data?.error?.message === "string" && data.error.message.slice(0, 200)) ||
       null;
-    console.error("sigilopay_error", JSON.stringify({ status: response.status, gatewayCode, gatewayMessage }));
+    console.error(logLabel, JSON.stringify({ status: response.status, gatewayCode, gatewayMessage }));
     if (response.status === 429) return { ok: false, status: 429, code: "gateway_rate_limited", gatewayCode, gatewayMessage };
     if (response.status === 404) return { ok: false, status: 404, code: "transaction_not_found", gatewayCode, gatewayMessage };
     if (response.status === 422 || response.status === 400) {
@@ -279,18 +355,21 @@ async function fetchTransactionStatus(env, deps, id) {
   const cached = cache.get(id);
   if (cached && now - cached.at < STATUS_CACHE_TTL_MS) return cached.result;
 
-  const result = await callSigilo(
-    deps.fetch,
-    env,
-    `/gateway/transactions?id=${encodeURIComponent(id)}`,
-    { method: "GET" },
-  );
+  const lx = usesLxPay(env);
+  const result = lx
+    ? await callLxPay(deps.fetch, env, `/api/v1/transactions/${encodeURIComponent(id)}`, { method: "GET" })
+    : await callSigilo(
+        deps.fetch,
+        env,
+        `/gateway/transactions?id=${encodeURIComponent(id)}`,
+        { method: "GET" },
+      );
   const mapped = result.ok
     ? {
         ok: true,
         body: {
           transactionId: result.data?.transactionId ?? result.data?.id ?? id,
-          status: result.data?.status ?? "PENDING",
+          status: lx ? mapLxStatus(result.data?.status) : result.data?.status ?? "PENDING",
           paidAt: result.data?.paidAt ?? null,
         },
       }
@@ -352,14 +431,22 @@ export function createChargeHandler(deps = {}) {
     }
 
     const payload = validation.payload;
-    // O callback é montado pelo servidor (nunca aceito do navegador).
-    const publicBase = (env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
-    if (publicBase) payload.callbackUrl = `${publicBase}/api/pix/webhook`;
-
-    const result = await callSigilo(fetchFn, env, "/gateway/pix/receive", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+    const lx = usesLxPay(env);
+    let result;
+    if (lx) {
+      result = await callLxPay(fetchFn, env, "/api/v1/transactions", {
+        method: "POST",
+        body: JSON.stringify(toLxPayload(payload)),
+      });
+    } else {
+      // O callback é montado pelo servidor (nunca aceito do navegador).
+      const publicBase = (env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
+      if (publicBase) payload.callbackUrl = `${publicBase}/api/pix/webhook`;
+      result = await callSigilo(fetchFn, env, "/gateway/pix/receive", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    }
     if (!result.ok) {
       return sendJson(res, result.status, {
         error: {
@@ -371,12 +458,25 @@ export function createChargeHandler(deps = {}) {
       });
     }
 
-    const tx = result.data || {};
+    let tx = result.data || {};
+    if (lx) {
+      // Resposta da LX Pay: id, status, pixCopyPaste, pixQrCode (imagem), pixExpiresAt.
+      tx = {
+        transactionId: tx.id ?? null,
+        status: mapLxStatus(tx.status),
+        pix: {
+          code: tx.pixCopyPaste ?? null,
+          image: tx.pixQrCode ?? null,
+          expiresAt: tx.pixExpiresAt ?? null,
+        },
+        _fields: Object.keys(tx),
+      };
+    }
     const pix = isPlainObject(tx.pix) ? tx.pix : {};
     if (!pix.code) {
       // A Sigilo Pay aceitou, mas a resposta veio sem o código Pix esperado.
       // Registra só os NOMES dos campos recebidos (sem valores) para diagnóstico.
-      const fields = `${Object.keys(tx).slice(0, 15).join(",")}|${Object.keys(pix).slice(0, 15).join(",")}`;
+      const fields = `${(tx._fields || Object.keys(tx)).slice(0, 20).join(",")}|${Object.keys(pix).slice(0, 15).join(",")}`;
       console.error("sigilopay_missing_pix_code", JSON.stringify({ fields }));
       return sendJson(res, 502, {
         error: {
@@ -429,7 +529,61 @@ export function createStatusHandler(deps = {}) {
   };
 }
 
-// POST /api/pix/webhook — aviso de pagamento da Sigilo Pay.
+// Aviso de pagamento da LX Pay. Este servidor não guarda pedidos (o site
+// libera o pedido consultando /api/pix/status), então o aviso só é
+// conferido e reconhecido. Com LXPAY_WEBHOOK_SECRET configurado, a
+// assinatura HMAC-SHA256("<unix>.<corpo>") é exigida.
+async function handleLxWebhook(req, res, resolved) {
+  const { env } = resolved;
+  let raw = req.body;
+  if (raw === undefined || raw === null) {
+    const chunks = [];
+    let size = 0;
+    try {
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > MAX_BODY_BYTES) return sendError(res, 400, "payload_too_large", "Payload inválido.");
+        chunks.push(chunk);
+      }
+    } catch {
+      return sendError(res, 400, "invalid_payload", "Payload inválido.");
+    }
+    raw = Buffer.concat(chunks).toString("utf8");
+  } else if (Buffer.isBuffer(raw)) raw = raw.toString("utf8");
+  else if (typeof raw !== "string") raw = JSON.stringify(raw);
+
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return sendError(res, 400, "invalid_payload", "Payload inválido.");
+  }
+  if (!isPlainObject(data)) return sendError(res, 400, "invalid_payload", "Payload inválido.");
+
+  const secret = env.LXPAY_WEBHOOK_SECRET;
+  if (!secret) {
+    // Sem secret não dá para conferir quem enviou: reconhece e não faz nada.
+    return sendJson(res, 200, { ok: true, verified: false });
+  }
+  const seconds = Math.floor(Date.parse(String(req.headers?.["x-webhook-timestamp"] || "")) / 1000);
+  const expected = createHmac("sha256", secret).update(`${seconds}.${raw}`).digest("hex");
+  if (!Number.isFinite(seconds) || !tokensMatch(String(req.headers?.["x-webhook-signature"] || ""), expected)) {
+    return sendError(res, 401, "invalid_signature", "Assinatura inválida.");
+  }
+
+  const id = data.data?.transactionId;
+  if (typeof id !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(id)) {
+    return sendJson(res, 200, { ok: true }); // evento sem venda (ex.: saque)
+  }
+  // Nunca confiar só no aviso: reconsulta a venda na LX Pay.
+  const result = await fetchTransactionStatus(env, resolved, id);
+  if (!result.ok && result.status !== 404) {
+    return sendError(res, 502, "gateway_error", "Tente novamente.");
+  }
+  return sendJson(res, 200, { ok: true, status: result.ok ? result.body.status : "NOT_FOUND" });
+}
+
+// POST /api/pix/webhook — aviso de pagamento (LX Pay ou Sigilo Pay).
 // Servidor-a-servidor: sem CORS, autenticado pelo token do painel.
 export function createWebhookHandler(deps = {}) {
   return async function handler(req, res) {
@@ -438,6 +592,7 @@ export function createWebhookHandler(deps = {}) {
     if (req.method !== "POST") {
       return sendError(res, 405, "method_not_allowed", "Método não permitido.");
     }
+    if (usesLxPay(env)) return handleLxWebhook(req, res, resolved);
     if (!env.SIGILOPAY_WEBHOOK_TOKEN) {
       return sendError(res, 500, "server_not_configured", "Webhook não configurado.");
     }

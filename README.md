@@ -1,6 +1,6 @@
 # Central do Açaí
 
-Site de delivery da Central do Açaí e servidor do Pix Sigilo Pay, tudo neste
+Site de delivery da Central do Açaí e servidor do Pix (LX Pay), tudo neste
 repositório:
 
 - **Site** — `index.html` na raiz, publicado via GitHub Pages em
@@ -18,6 +18,15 @@ repositório:
 As chaves vão **só** nas Environment Variables da Vercel
 (Settings → Environment Variables), nunca neste repositório nem no site:
 
+- `LXPAY_PUBLIC_KEY` — chave pública de vendas da LX Pay (`pk_live_...`)
+- `LXPAY_SECRET_KEY` — chave secreta de vendas da LX Pay (`sk_live_...`)
+- `LXPAY_WEBHOOK_SECRET` — (opcional) secret do webhook da LX Pay (`whsec_...`);
+  cadastre o webhook apontando para `/api/pix/webhook`
+
+Com as duas chaves da LX Pay cadastradas, o Pix é gerado pela LX Pay. Sem
+elas, o servidor continua usando a Sigilo Pay (variáveis abaixo), para a
+troca não derrubar o pagamento.
+
 - `SIGILOPAY_PUBLIC_KEY` — chave pública da Sigilo Pay
 - `SIGILOPAY_SECRET_KEY` — chave secreta da Sigilo Pay
 - `SIGILOPAY_WEBHOOK_TOKEN` — token do webhook do painel Sigilo Pay
@@ -32,5 +41,5 @@ As chaves vão **só** nas Environment Variables da Vercel
 npm test
 ```
 
-Testes locais das funções da Vercel com a Sigilo Pay simulada (mock) — sem
+Testes locais das funções da Vercel com a LX Pay e a Sigilo Pay simuladas (mock) — sem
 rede real e sem chaves reais.
