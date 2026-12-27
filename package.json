@@ -1,0 +1,1 @@
+{"description":"Central do Açaí — site (GitHub Pages) e servidor Pix Sigilo Pay (Vercel Serverless Functions em api/pix/).","name":"central-acai","private":true,"scripts":{"test":"node --test test/*.test.js"},"type":"module"}
