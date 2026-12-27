@@ -45,15 +45,18 @@ function sendError(res, status, code, message) {
 
 // CORS restrito: só a origem configurada em ALLOWED_ORIGIN (ou o padrão,
 // o site no GitHub Pages) recebe Access-Control-Allow-Origin.
-function allowedOrigin(env) {
-  return (env.ALLOWED_ORIGIN || DEFAULT_ALLOWED_ORIGIN).trim();
+function allowedOrigins(env) {
+  const fromEnv = (env.ALLOWED_ORIGIN || "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  return [...new Set([DEFAULT_ALLOWED_ORIGIN, "https://centralacai.vercel.app", ...fromEnv])];
 }
 
 function applyCors(req, res, env) {
-  const allowed = allowedOrigin(env);
   const origin = req.headers?.origin || "";
-  if (!allowed || origin !== allowed) return false;
-  res.setHeader("access-control-allow-origin", allowed);
+  if (!allowedOrigins(env).includes(origin)) return false;
+  res.setHeader("access-control-allow-origin", origin);
   res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
   res.setHeader("access-control-allow-headers", "content-type");
   res.setHeader("access-control-max-age", "86400");
@@ -62,11 +65,11 @@ function applyCors(req, res, env) {
 }
 
 function isOriginAllowed(req, env) {
-  const allowed = allowedOrigin(env);
-  if (!allowed) return true;
   const origin = req.headers?.origin;
   if (!origin) return true; // curl/servidor: sem Origin, CORS não se aplica
-  return origin === allowed;
+  if (allowedOrigins(env).includes(origin)) return true;
+  console.error("origin_not_allowed", JSON.stringify({ origin }));
+  return false;
 }
 
 // Responde o preflight OPTIONS. Retorna true se a requisição era OPTIONS
