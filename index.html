@@ -980,9 +980,14 @@ function startPixPayment(){
 function createPixCharge(){
  if(!PIX_API_URL){pixChargeFailed();return}
  fetch(PIX_API_URL+"/pix/charge",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(pixPayload())})
- .then(function(r){if(!r.ok)throw new Error("http");return r.json()})
+ .then(function(r){
+   return r.json().catch(function(){return null}).then(function(d){
+     if(!r.ok){var e=(d&&d.error)||{};throw {reason:e.gatewayMessage||e.message||"",code:e.gatewayCode||e.code||("http "+r.status)}}
+     return d;
+   });
+ })
  .then(function(d){
-   if(!d||!d.pix||!d.pix.code)throw new Error("resposta");
+   if(!d||!d.pix||!d.pix.code)throw {reason:"",code:"sem_codigo_pix"};
    pixTx=d;
    $("pixQrEmpty").classList.add("hidden");
    if(d.pix.image){$("pixQrImg").src=d.pix.image;$("pixQrImg").classList.remove("hidden")}
@@ -993,14 +998,16 @@ function createPixCharge(){
    stopPixTimers();startPixCountdown(d.pix.expiresAt);
    pixPollTimer=setInterval(checkPixStatus,8000);
  })
- .catch(function(){pixChargeFailed()});
+ .catch(function(e){pixChargeFailed(e&&e.code?e:{reason:"",code:"sem_conexao"})});
 }
-function pixChargeFailed(){
+function pixChargeFailed(e){
  stopPixTimers();
  setPixStatus("Não foi possível gerar o Pix agora","err",false);
  $("pixQrImg").classList.add("hidden");
  $("pixQrEmpty").classList.remove("hidden");
- $("pixQrEmpty").textContent="O Pix está indisponível neste momento. Seu pedido não foi cobrado — tente novamente em instantes.";
+ var why=e&&e.reason?String(e.reason).slice(0,200):"O Pix está indisponível neste momento.";
+ if(!/[.!?]$/.test(why))why+=".";
+ $("pixQrEmpty").textContent=why+" Seu pedido não foi cobrado — confira seus dados e tente novamente."+(e&&e.code?" (código: "+String(e.code).slice(0,160)+")":"");
  $("pixRetry").classList.remove("hidden");
 }
 function startPixCountdown(expiresAt){
