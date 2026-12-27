@@ -373,6 +373,20 @@ export function createChargeHandler(deps = {}) {
 
     const tx = result.data || {};
     const pix = isPlainObject(tx.pix) ? tx.pix : {};
+    if (!pix.code) {
+      // A Sigilo Pay aceitou, mas a resposta veio sem o código Pix esperado.
+      // Registra só os NOMES dos campos recebidos (sem valores) para diagnóstico.
+      const fields = `${Object.keys(tx).slice(0, 15).join(",")}|${Object.keys(pix).slice(0, 15).join(",")}`;
+      console.error("sigilopay_missing_pix_code", JSON.stringify({ fields }));
+      return sendJson(res, 502, {
+        error: {
+          code: `pix_code_missing [${fields}]`,
+          message: "A cobrança foi criada, mas o código Pix não veio na resposta.",
+          gatewayCode: null,
+          gatewayMessage: null,
+        },
+      });
+    }
     // Devolve só o necessário para o cliente pagar — nada de dados do cliente.
     return sendJson(res, 201, {
       transactionId: tx.transactionId ?? null,
