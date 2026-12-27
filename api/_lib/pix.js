@@ -22,9 +22,9 @@
 // Este arquivo fica em api/_lib/ de propósito: pastas/arquivos com "_"
 // não viram rota na Vercel, é só módulo compartilhado.
 
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
-const DEFAULT_API_BASE = "https://app.sigilopay.com.br/api/v1";
+const DEFAULT_API_BASE = "https://api.lxpayoficial.online";
 const DEFAULT_ALLOWED_ORIGIN = "https://ofertadigital.github.io";
 const STATUS_CACHE_TTL_MS = 5000;
 const MAX_BODY_BYTES = 64 * 1024;
@@ -229,21 +229,21 @@ function validateChargePayload(data) {
 }
 
 function apiBase(env) {
-  return (env.SIGILOPAY_API_BASE || DEFAULT_API_BASE).replace(/\/+$/, "");
+  return (env.LXPAY_API_BASE || DEFAULT_API_BASE).replace(/\/+$/, "");
 }
 
-function sigiloHeaders(env) {
+function gatewayHeaders(env) {
+  const auth = Buffer.from(`${env.LXPAY_PUBLIC_KEY}:${env.LXPAY_SECRET_KEY}`).toString("base64");
   return {
     "content-type": "application/json",
     accept: "application/json",
     "user-agent": "central-do-acai-pix-server/1.0",
-    "x-public-key": env.SIGILOPAY_PUBLIC_KEY,
-    "x-secret-key": env.SIGILOPAY_SECRET_KEY,
+    authorization: `Basic ${auth}`,
   };
 }
 
 function hasKeys(env) {
-  return Boolean(env.SIGILOPAY_PUBLIC_KEY && env.SIGILOPAY_SECRET_KEY);
+  return Boolean(env.LXPAY_PUBLIC_KEY && env.LXPAY_SECRET_KEY);
 }
 
 // ---------- UTMify ----------
@@ -338,7 +338,7 @@ async function callSigilo(fetchFn, env, path, init) {
   try {
     response = await fetchFn(`${apiBase(env)}${path}`, {
       ...init,
-      headers: sigiloHeaders(env),
+      headers: gatewayHeaders(env),
       redirect: "manual",
     });
   } catch {
@@ -363,7 +363,7 @@ async function callSigilo(fetchFn, env, path, init) {
       (typeof data?.message === "string" && data.message.slice(0, 200)) ||
       (typeof data?.error?.message === "string" && data.error.message.slice(0, 200)) ||
       null;
-    console.error("sigilopay_error", JSON.stringify({ status: response.status, gatewayCode, gatewayMessage }));
+    console.error("lxpay_error", JSON.stringify({ status: response.status, gatewayCode, gatewayMessage }));
     if (response.status === 429) return { ok: false, status: 429, code: "gateway_rate_limited", gatewayCode, gatewayMessage };
     if (response.status === 404) return { ok: false, status: 404, code: "transaction_not_found", gatewayCode, gatewayMessage };
     if (response.status === 422 || response.status === 400) {
@@ -383,7 +383,7 @@ async function fetchTransactionStatus(env, deps, id) {
   const result = await callSigilo(
     deps.fetch,
     env,
-    `/gateway/transactions?id=${encodeURIComponent(id)}`,
+    `/api/v1/transactions/${encodeURIComponent(id)}`,
     { method: "GET" },
   );
   const mapped = result.ok
@@ -391,8 +391,8 @@ async function fetchTransactionStatus(env, deps, id) {
         ok: true,
         raw: result.data,
         body: {
-          transactionId: result.data?.transactionId ?? result.data?.id ?? id,
-          status: result.data?.status ?? "PENDING",
+          transactionId: result.data?.id ?? id,
+          status: { paid: "COMPLETED", pending: "PENDING", processing: "PENDING", failed: "FAILED", cancelled: "FAILED", refunded: "REFUNDED" }[result.data?.status] ?? "PENDING",
           paidAt: result.data?.paidAt ?? null,
         },
       }
@@ -454,13 +454,42 @@ export function createChargeHandler(deps = {}) {
     }
 
     const payload = validation.payload;
-    // O callback é montado pelo servidor (nunca aceito do navegador).
+    // Cobrança Pix na LXPay (valores em centavos, Basic Auth pk:sk).
     const publicBase = (env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
-    if (publicBase) payload.callbackUrl = `${publicBase}/api/pix/webhook`;
+    const phoneDigits = onlyDigits(payload.client.phone);
+    const lxPayload = {
+      amount: Math.round(payload.amount * 100),
+      currency: "BRL",
+      method: "pix",
+      description: payload.description || "Pedido Central do Açaí",
+      customer: {
+        name: payload.client.name,
+        email: payload.client.email,
+        document: payload.client.document,
+        phone: phoneDigits.startsWith("55") ? `+${phoneDigits}` : `+55${phoneDigits}`,
+      },
+      items: payload.products.map((item) => ({
+        title: item.name,
+        quantity: item.quantity,
+        unitPrice: Math.round(item.price * 100),
+        externalRef: item.id,
+      })),
+      metadata: {
+        ...(payload.metadata || {}),
+        utmify: JSON.stringify({
+          client: payload.client,
+          products: payload.products,
+          amount: payload.amount,
+          trackingParameters: validation.trackingParameters,
+        }).slice(0, 4000),
+      },
+      idempotencyKey: payload.identifier || `central-acai-${now()}`,
+    };
+    if (publicBase) lxPayload.webhookUrl = `${publicBase}/api/pix/webhook`;
 
-    const result = await callSigilo(fetchFn, env, "/gateway/pix/receive", {
+    const result = await callSigilo(fetchFn, env, "/api/v1/transactions", {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify(lxPayload),
     });
     if (!result.ok) {
       return sendJson(res, result.status, {
@@ -474,7 +503,6 @@ export function createChargeHandler(deps = {}) {
     }
 
     const tx = result.data || {};
-    const pix = isPlainObject(tx.pix) ? tx.pix : {};
     // Pix gerado: avisa a UTMify (waiting_payment) com as UTMs do pedido.
     await sendUtmifyOrder(
       env,
@@ -492,12 +520,12 @@ export function createChargeHandler(deps = {}) {
     );
     // Devolve só o necessário para o cliente pagar — nada de dados do cliente.
     return sendJson(res, 201, {
-      transactionId: tx.transactionId ?? null,
-      status: tx.status ?? "PENDING",
+      transactionId: tx.id ?? null,
+      status: "PENDING",
       pix: {
-        code: pix.code ?? null,
-        image: pix.image ?? null,
-        expiresAt: pix.expiresAt ?? null,
+        code: tx.pixCopyPaste ?? null,
+        image: tx.pixQrCode ?? tx.pixQrCodeUrl ?? null,
+        expiresAt: tx.pixExpiresAt ?? null,
       },
     });
   };
@@ -541,18 +569,28 @@ export function createWebhookHandler(deps = {}) {
     if (req.method !== "POST") {
       return sendError(res, 405, "method_not_allowed", "Método não permitido.");
     }
-    if (!env.SIGILOPAY_WEBHOOK_TOKEN) {
+    if (!env.LXPAY_WEBHOOK_TOKEN) {
       return sendError(res, 500, "server_not_configured", "Webhook não configurado.");
     }
     const { data, error } = await readJsonBody(req);
     if (error || !isPlainObject(data)) {
       return sendError(res, 400, "invalid_payload", "Payload inválido.");
     }
-    if (!tokensMatch(data.token, env.SIGILOPAY_WEBHOOK_TOKEN)) {
-      return sendError(res, 401, "invalid_token", "Token inválido.");
+    // Assinatura HMAC da LXPay quando o corpo cru está disponível.
+    // Sem corpo cru, a reconsulta da transação abaixo é a prova do pagamento.
+    const signature = req.headers?.["x-webhook-signature"];
+    const timestamp = req.headers?.["x-webhook-timestamp"];
+    if (signature && timestamp && typeof req.body === "string") {
+      const t = Math.floor(new Date(timestamp).getTime() / 1000);
+      const expected = createHmac("sha256", env.LXPAY_WEBHOOK_TOKEN)
+        .update(`${t}.${req.body}`)
+        .digest("hex");
+      if (!tokensMatch(signature, expected)) {
+        return sendError(res, 401, "invalid_token", "Assinatura inválida.");
+      }
     }
 
-    const tx = isPlainObject(data.transaction) ? data.transaction : {};
+    const tx = isPlainObject(data.data) ? data.data : {};
     const id = tx.transactionId ?? tx.id ?? data.transactionId ?? data.id;
     if (typeof id !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(id)) {
       return sendError(res, 400, "invalid_transaction_id", "Transação inválida.");
@@ -572,21 +610,23 @@ export function createWebhookHandler(deps = {}) {
       const utmifyStatus = result.ok ? statusMap[result.body.status] : null;
       if (utmifyStatus) {
         const raw = isPlainObject(result.raw) ? result.raw : tx;
-        const client = isPlainObject(raw.client) ? raw.client : raw.customer;
-        const products = Array.isArray(raw.products) ? raw.products : null;
-        const amount = Number(raw.amount);
+        let stored = {};
+        try { stored = JSON.parse(raw.metadata?.utmify || "{}"); } catch { stored = {}; }
+        const client = stored.client || (raw.customerName ? { name: raw.customerName, email: raw.customerEmail, phone: raw.customerPhone, document: raw.customerDocument } : null);
+        const products = stored.products || null;
+        const amount = stored.amount || (Number(raw.amount) > 0 ? Number(raw.amount) / 100 : NaN);
         if (isPlainObject(client) && products?.length && Number.isFinite(amount) && amount > 0) {
           const metadata = isPlainObject(raw.metadata) ? raw.metadata : {};
           const trackingParameters = {};
           for (const key of ["src", "sck", "utm_source", "utm_campaign", "utm_medium", "utm_content", "utm_term"]) {
-            trackingParameters[key] = typeof metadata[key] === "string" ? metadata[key] : null;
+            trackingParameters[key] = stored.trackingParameters?.[key] ?? (typeof metadata[key] === "string" ? metadata[key] : null);
           }
           const createdRaw = raw.createdAt || raw.created_at;
           await sendUtmifyOrder(
             env,
             resolved.fetch,
             buildUtmifyOrder({
-              orderId: raw.identifier || id,
+              orderId: raw.externalReference || tx.externalReference || id,
               status: utmifyStatus,
               createdAt: createdRaw && !Number.isNaN(Date.parse(createdRaw)) ? new Date(createdRaw) : new Date(resolved.now()),
               approvedDate: utmifyStatus === "paid" ? new Date(resolved.now()) : null,
